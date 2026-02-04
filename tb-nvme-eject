@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+PCI_BDF_RE = re.compile(r"^\d{4}:\d{2}:\d{2}\.\d$")
+
+def shutil_which(cmd: str) -> Optional[str]:
+    for d in os.environ.get("PATH", "").split(":"):
+        p = Path(d) / cmd
+        if p.exists() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+def run(cmd: str, *, dry_run: bool = False, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess | None:
+    if dry_run:
+        print(f"[DRY-RUN] {cmd}")
+        return None
+    print(f"[EXECUTING] {cmd}")
+    return subprocess.run(
+        shlex.split(cmd),
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+def resolve_block_dev(path_str: str) -> Path:
+    p = Path(path_str)
+    if not p.exists():
+        raise FileNotFoundError(f"{p} does not exist")
+
+    rp = p.resolve()
+    if not str(rp).startswith("/dev/"):
+        raise RuntimeError(f"Resolved path is not a /dev node: {rp}")
+    return rp
+
+def ns_name_from_dev(dev: Path) -> str:
+    return dev.name  # e.g. nvme2n1
+
+def controller_name_from_ns(ns: str) -> str:
+    m = re.match(r"^(nvme\d+)", ns)
+    if not m:
+        raise RuntimeError(f"Not an nvme namespace device: {ns}")
+    return m.group(1)  # e.g. nvme2
+
+def sysfs_block_path(ns: str) -> Path:
+    return Path("/sys/class/block") / ns
+
+def sysfs_pci_path_from_ns(ns: str) -> Path:
+    # /sys/class/block/nvme2n1/device/device -> .../0000:22:00.0
+    return (sysfs_block_path(ns) / "device" / "device").resolve()
+
+def read_text(p: Path) -> str:
+    return p.read_text(errors="replace").strip()
+
+def pci_removable_flag(pci_path: Path) -> str | None:
+    """
+    Prefer PCI-level removability for TB/PCIe-tunneled NVMe.
+    Many NVMe namespaces expose block 'removable' = 0 even though the PCIe device is hot-unpluggable.
+    """
+    f = pci_path / "removable"
+    if f.exists():
+        return read_text(f)
+    # Same node via canonical sysfs path
+    bdf = pci_path.name
+    f2 = Path("/sys/bus/pci/devices") / bdf / "removable"
+    if f2.exists():
+        return read_text(f2)
+    return None
+
+def pci_bdf_from_path(pci_path: Path) -> str:
+    bdf = pci_path.name
+    if not PCI_BDF_RE.match(bdf):
+        raise RuntimeError(f"Unexpected PCI device directory name: {bdf} (from {pci_path})")
+    return bdf
+
+def pci_ancestors(pci_path: Path) -> List[Path]:
+    out = [pci_path]
+    for parent in pci_path.parents:
+        if parent.name and PCI_BDF_RE.match(parent.name):
+            out.append(parent)
+    return out
+
+def lspci_desc(bdf: str, *, dry_run: bool) -> Optional[str]:
+    if shutil_which("lspci") is None:
+        return None
+    cp = run(f"lspci -D -s {bdf}", dry_run=dry_run, capture=True, check=False)
+    if cp is None:
+        # dry-run: pretend we have no details
+        return None
+    s = (cp.stdout or "").strip()
+    return s if s else None
+
+def looks_thunderbolt_chain(pci_path: Path, *, dry_run: bool) -> Tuple[bool, List[str]]:
+    """
+    Heuristic: if any PCI ancestor's lspci description mentions Thunderbolt/Titan Ridge/Alpine Ridge/Goshen Ridge/JHL.
+    """
+    notes: List[str] = []
+    if shutil_which("lspci") is None:
+        notes.append("lspci not found; cannot positively detect Thunderbolt ancestry.")
+        return (False, notes)
+
+    tb_hit = False
+    for anc in pci_ancestors(pci_path):
+        bdf = anc.name
+        desc = lspci_desc(bdf, dry_run=dry_run)
+        if not desc:
+            continue
+        notes.append(desc)
+        if re.search(r"(Thunderbolt|Titan Ridge|Alpine Ridge|Goshen Ridge|JHL\d+)", desc, re.IGNORECASE):
+            tb_hit = True
+
+    return (tb_hit, notes)
+
+def list_controller_namespaces(ctrl: str) -> List[str]:
+    # e.g. /dev/nvme2n1, /dev/nvme2n2 ...
+    # We only want real namespace block nodes (not partitions)
+    # Pattern /dev/nvme2n[0-9]+
+    nss: List[str] = []
+    dev_dir = Path("/dev")
+    for p in dev_dir.glob(f"{ctrl}n*"):
+        if re.match(rf"^{re.escape(ctrl)}n\d+$", p.name):
+            nss.append(str(p))
+    return sorted(nss)
+
+def list_mountpoints_for_device_tree(devnode: str, *, dry_run: bool) -> List[str]:
+    """
+    Returns mountpoints in the block tree under devnode (namespace), using lsblk MOUNTPOINTS.
+    Parses raw \x0a separators deterministically.
+    """
+    # We need raw output: embedded newlines in MOUNTPOINTS become \x0a which we split.
+    cp = run(f"lsblk -nrpo NAME,MOUNTPOINTS {shlex.quote(devnode)}", capture=True, check=False)
+    if cp is None:
+        return []
+    out = cp.stdout or ""
+    mps: List[str] = []
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        mp_field = parts[1].strip()
+        if not mp_field:
+            continue
+        for mp in mp_field.split("\\x0a"):
+            mp = mp.strip()
+            if mp:
+                mps.append(mp)
+    # de-dup, deepest-first
+    return sorted(set(mps), key=len, reverse=True)
+
+def list_mountpoints_for_controller(ctrl: str, *, dry_run: bool) -> List[str]:
+    mps: List[str] = []
+    for nsdev in list_controller_namespaces(ctrl):
+        mps.extend(list_mountpoints_for_device_tree(nsdev, dry_run=dry_run))
+    return sorted(set(mps), key=len, reverse=True)
+
+def umount_or_die(mp: str, *, dry_run: bool) -> None:
+    if dry_run:
+        print(f"[DRY-RUN] umount {mp}")
+        return
+    print(f"[EXECUTING] umount {mp}")
+    proc = subprocess.run(["umount", mp], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        raise RuntimeError(f"umount failed for {mp}: {err}")
+
+def nvme_flush_or_die(nsdev: str, *, dry_run: bool) -> None:
+    # nvme-cli flush is namespace-scoped, so flush the namespace node.
+    if dry_run:
+        print(f"[DRY-RUN] nvme flush {nsdev}")
+        return
+    print(f"[EXECUTING] nvme flush {nsdev}")
+    proc = subprocess.run(["nvme", "flush", nsdev], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"nvme flush failed for {nsdev}: {err}")
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Safely eject Thunderbolt PCIe-tunneled NVMe (flush + unmount + logical PCI remove)."
+    )
+    ap.add_argument("dev", help="Device path (e.g. /dev/disk/by-id/nvme-..., /dev/nvme2n1)")
+    ap.add_argument("--dry-run", action="store_true", help="Perform checks/actions but do NOT write to PCI remove.")
+    ap.add_argument("--force", action="store_true", help="Skip removable/TB checks and allow eject even if '/' is in scope.")
+    ap.add_argument("--no-umount", action="store_true", help="Do not attempt to unmount; will abort if anything is mounted.")
+    ap.add_argument("--sleep", type=float, default=1.0, help="Seconds to wait after flush/sync before PCI remove.")
+    args = ap.parse_args()
+
+    dev = resolve_block_dev(args.dev)
+    ns = ns_name_from_dev(dev)
+    ctrl = controller_name_from_ns(ns)
+
+    print(f"Input:        {args.dev}")
+    print(f"Block device: {dev}")
+    print(f"Namespace:    /dev/{ns}")
+    print(f"Controller:   {ctrl}")
+
+    pci_path = sysfs_pci_path_from_ns(ns)
+    bdf = pci_bdf_from_path(pci_path)
+    print(f"PCI device:   {pci_path} ({bdf})")
+
+    namespaces = list_controller_namespaces(ctrl)
+    if not namespaces:
+        raise RuntimeError(f"No namespaces found for controller {ctrl} (expected /dev/{ctrl}nX).")
+    print("Namespaces:   " + ", ".join(namespaces))
+
+    # Removable / TB checks
+    pci_rem = pci_removable_flag(pci_path)
+    if pci_rem is not None:
+        print(f"PCI removable attribute: {pci_path}/removable = {pci_rem!r}")
+    else:
+        print("PCI removable attribute: (missing)")
+
+    tb, tb_notes = looks_thunderbolt_chain(pci_path, dry_run=args.dry_run)
+    if tb_notes:
+        print("PCI ancestry (lspci -D -s ...):")
+        for line in tb_notes:
+            print(f"  {line}")
+
+    if not args.force:
+        # Accept either: PCI removable != "0" OR Thunderbolt ancestry detected.
+        pci_says_removable = (pci_rem is not None) and (pci_rem.strip() != "0")
+        ok = pci_says_removable or tb
+        if not ok:
+            raise RuntimeError(
+                "Refusing to eject: neither PCI 'removable' indicates removable nor Thunderbolt ancestry detected.\n"
+                "If you are absolutely sure, re-run with --force."
+            )
+
+    # Mountpoint safety gate (across ALL namespaces of controller)
+    mps = list_mountpoints_for_controller(ctrl, dry_run=args.dry_run)
+    if mps:
+        print("Mounted targets (controller-wide):")
+        for mp in mps:
+            print(f"  {mp}")
+    else:
+        print("Mounted targets (controller-wide): None")
+
+    if ("/" in mps) and (not args.force):
+        raise RuntimeError("Refusing to eject: '/' is mounted on this controller. Use --force only if you REALLY mean it.")
+
+    if mps and args.no_umount:
+        raise RuntimeError("Refusing to eject: mountpoints exist and --no-umount was given.")
+
+    # Unmount (deepest-first), stop on first failure
+    if mps and not args.no_umount:
+        for mp in mps:
+            umount_or_die(mp, dry_run=args.dry_run)
+
+        # Re-check: must be clean before flushing/removing
+        remaining = list_mountpoints_for_controller(ctrl, dry_run=args.dry_run)
+        if remaining:
+            if remaining:
+                print("Remaining rounted targets (controller-wide) after unmount:")
+                for mp in remaining:
+                    print(f"  {mp}")
+            else:
+                print("Remaining rounted targets (controller-wide) after unmount: None")
+            if not args.dry_run:
+                raise RuntimeError(f"Refusing to eject: remaining mountpoints after umount: {remaining}")
+
+    # Flush ALL namespaces strictly
+    for nsdev in namespaces:
+        nvme_flush_or_die(nsdev, dry_run=args.dry_run)
+
+    run("sync", dry_run=args.dry_run, check=True)
+
+    if args.sleep > 0:
+        if args.dry_run:
+            print(f"[DRY-RUN] sleep {args.sleep}")
+        else:
+            time.sleep(args.sleep)
+
+    remove_file = Path("/sys/bus/pci/devices") / bdf / "remove"
+    if not remove_file.exists():
+        raise RuntimeError(f"Missing remove file: {remove_file} (is this a PCI device?)")
+
+    if args.dry_run:
+        print(f"[DRY-RUN] would write '1' to {remove_file}")
+    else:
+        print(f"[EXECUTING] write '1' to {remove_file}")
+        remove_file.write_text("1")
+
+    print("Done. You can unplug now.")
+    return 0
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        raise SystemExit(2)
+
