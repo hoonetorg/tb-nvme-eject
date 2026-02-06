@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import os
+import json
 import re
 import shlex
 import subprocess
@@ -162,25 +163,81 @@ def list_mountpoints_for_controller(ctrl: str, *, dry_run: bool) -> List[str]:
     return sorted(set(mps), key=len, reverse=True)
 
 def umount_or_die(mp: str, *, dry_run: bool) -> None:
+    proc = run(f"umount {mp}", dry_run=dry_run, capture=True, check=False)
+    if not dry_run:
+        if proc.returncode != 0:
+            err = (proc.stderr or "").strip()
+            raise RuntimeError(f"umount failed for {mp}: {err}")
+
+def list_crypt_mappers_for_controller(ctrl: str, *, dry_run: bool) -> List[str]:
+    """
+    Return dm-crypt mapping names (e.g. 'cryptdata', 'luks-UUID') that are in the
+    block tree of any namespace under this controller.
+    Uses lsblk JSON so we don't have to parse tree glyphs.
+    """
+    # If cryptsetup isn't available, we still return candidates; close will fail later anyway.
+    # Using PATH (no /sbin hardcode).
+    cp = run(f"lsblk -J -o NAME,TYPE,PKNAME /dev/{ctrl}n1", dry_run=False, capture=True, check=False)
+    if cp is None:
+        return []
+    out = (cp.stdout or "").strip()
+    if not out:
+        return []
+
+    try:
+        data = json.loads(out)
+    except Exception:
+        return []
+
+    # namespaces under this controller
+    ns_names = {Path(p).name for p in list_controller_namespaces(ctrl)}
+    crypts: set[str] = set()
+
+    def walk(node: dict):
+        name = node.get("name")
+        typ = node.get("type")
+        pk = node.get("pkname")
+
+        # We want dm-crypt devices whose parent is one of the controller namespaces OR its partitions.
+        # pkname can be e.g. 'nvme2n1p3' or 'nvme2n1'
+        if typ == "crypt" and isinstance(pk, str):
+            if pk.startswith(tuple(ns_names)):
+                crypts.add(str(name))
+
+        for ch in node.get("children", []) or []:
+            walk(ch)
+
+    for blk in (data.get("blockdevices") or []):
+        walk(blk)
+
+    return sorted(crypts)
+
+def crypt_close_or_die(mapper_name: str, *, dry_run: bool) -> None:
+    """
+    Close dm-crypt mapping by name (NAME from lsblk, typically 'cryptdata' or 'luks-...').
+    """
     if dry_run:
-        print(f"[DRY-RUN] umount {mp}")
+        print(f"[DRY-RUN] cryptsetup close {mapper_name}")
         return
-    print(f"[EXECUTING] umount {mp}")
-    proc = subprocess.run(["umount", mp], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    print(f"[EXECUTING] cryptsetup close {mapper_name}")
+    proc = subprocess.run(["cryptsetup", "close", mapper_name], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if proc.returncode != 0:
-        err = (proc.stderr or "").strip()
-        raise RuntimeError(f"umount failed for {mp}: {err}")
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"cryptsetup close failed for {mapper_name}: {err}")
+
+
+
+
+
+
 
 def nvme_flush_or_die(nsdev: str, *, dry_run: bool) -> None:
     # nvme-cli flush is namespace-scoped, so flush the namespace node.
-    if dry_run:
-        print(f"[DRY-RUN] nvme flush {nsdev}")
-        return
-    print(f"[EXECUTING] nvme flush {nsdev}")
-    proc = subprocess.run(["nvme", "flush", nsdev], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"nvme flush failed for {nsdev}: {err}")
+    proc = run(f"nvme flush {nsdev}", dry_run=dry_run, capture=True, check=False)
+    if not dry_run:
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"nvme flush failed for {nsdev}: {err}")
 
 def main() -> int:
     ap = argparse.ArgumentParser(
@@ -257,14 +314,31 @@ def main() -> int:
         # Re-check: must be clean before flushing/removing
         remaining = list_mountpoints_for_controller(ctrl, dry_run=args.dry_run)
         if remaining:
-            if remaining:
-                print("Remaining rounted targets (controller-wide) after unmount:")
-                for mp in remaining:
-                    print(f"  {mp}")
-            else:
-                print("Remaining rounted targets (controller-wide) after unmount: None")
+            print("Remaining mounted targets (controller-wide) after unmount:")
+            for mp in remaining:
+                print(f"  {mp}")
             if not args.dry_run:
                 raise RuntimeError(f"Refusing to eject: remaining mountpoints after umount: {remaining}")
+        else:
+            print("Remaining mounted targets (controller-wide) after unmount: None")
+
+
+    # Close LUKS/dm-crypt mappings that sit on this controller (controller-wide).
+    # This is important: PCI remove yanks the whole controller; leaving dm devices open is messy/unsafe.
+    crypts = list_crypt_mappers_for_controller(ctrl, dry_run=args.dry_run)
+    if crypts:
+        print("Closing dm-crypt mappings (controller-wide):")
+        for name in crypts:
+            print(f"  {name}")
+        for name in crypts:
+            crypt_close_or_die(name, dry_run=args.dry_run)
+
+        # Verify: no crypt mappings remain in the controller tree
+        crypts_after = list_crypt_mappers_for_controller(ctrl, dry_run=args.dry_run)
+        if crypts_after:
+            raise RuntimeError(f"Refusing to eject: dm-crypt mappings still present after close: {crypts_after}")
+    else:
+        print("dm-crypt mappings (controller-wide): None")
 
     # Flush ALL namespaces strictly
     for nsdev in namespaces:
@@ -288,7 +362,10 @@ def main() -> int:
         print(f"[EXECUTING] write '1' to {remove_file}")
         remove_file.write_text("1")
 
-    print("Done. You can unplug now.")
+    if args.dry_run:
+        print("Dry-run complete. Device was NOT removed. Do NOT unplug based on dry-run output alone.")
+    else:
+        print("Done. You can unplug now.")
     return 0
 
 if __name__ == "__main__":
